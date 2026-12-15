@@ -21,7 +21,7 @@ metadata {
 }
 
 def getDriverVersion() {
-    return "v1.0.3"  // v1.0.3: per-message log only with debug logging on; v1.0.2: mqttWatchdog collapses duplicate schedules (hub load fix)
+    return "v1.0.4"  // v1.0.4: reconnect backoff (1 min doubling to 30 min), one reconnect at a time (hub load fix when the broker is down); v1.0.3: per-message log only with debug logging on; v1.0.2: mqttWatchdog collapses duplicate schedules (hub load fix)
     // only send burst of anyShown
 }
 
@@ -41,25 +41,60 @@ def initialize() {
     log.info "Initializing MQTT connection to ${brokerUrl} topic ${mqttTopic}"
     if (!brokerUrl || !mqttTopic) return
 
-    connectToMqtt()
+    // unschedule() BEFORE connecting (v1.0.4): it used to run after, so when
+    // the first connect failed, the retry it had just scheduled was cancelled.
     unschedule()
+    state.reconnectFailures = 0
+    state.nextReconnectAt = 0
     schedule("0 0 0 * * ?", midnightReset)
     runEvery1Hour(hourlyDeltaUpdate)
     runEvery5Minutes("mqttWatchdog")                /*ADDED TO RESTART */
+    connectToMqtt()
 
     if (debugEnable) runIn(1500, disableDebug)
 }
 
 /* -------------------- MQTT MANAGEMENT -------------------- */
+// Why the backoff (v1.0.4, 2026-12-14): a connect to a broker that isn't
+// there blocks for ~7 s on one of the hub's few worker threads. v1.0.3
+// retried every 60 s forever, and the watchdog started extra reconnects on
+// top, so with the broker PC off for a day this one driver (plus the other
+// MQTT drivers doing the same) kept the hub at "severe" load. Now: one
+// pending reconnect at a time, 1, 2, 4, 8, 16 then 30 min apart, reset on
+// success. After the broker comes back it can take up to 30 min to
+// reconnect; press Initialize on the device to reconnect at once.
 
-def connectToMqtt() {
+long reconnectDelaySeconds(int failures) {
+    long delay = 60L * (1L << Math.min(failures, 5))   // 60, 120, 240, 480, 960, 1920
+    return Math.min(delay, 1800L)
+}
+
+boolean reconnectPending() {
+    return (state.nextReconnectAt ?: 0) > now()
+}
+
+def scheduleReconnect(String why) {
+    if (reconnectPending()) return     // one at a time: a retry is already booked
+    int failures = (state.reconnectFailures ?: 0) as int
+    long delay = reconnectDelaySeconds(failures)
+    state.nextReconnectAt = now() + delay * 1000
+    log.warn "MQTT: ${why}. Next reconnect in ${delay / 60} min (failure ${failures + 1})."
+    runIn(delay, reconnectMqtt)
+}
+
+boolean connectToMqtt() {
     try {
         interfaces.mqtt.connect(brokerUrl, "hubitat_${device.id}", null, null)
-        log.info "Connected to MQTT broker at ${brokerUrl}"
         interfaces.mqtt.subscribe(mqttTopic)
+        log.info "Connected to MQTT broker at ${brokerUrl}"
+        state.reconnectFailures = 0
+        state.nextReconnectAt = 0
+        return true
     } catch (e) {
-        log.warn "MQTT connect failed: ${e.message}. Retrying in 60s."
-        runIn(60, reconnectMqtt)
+        scheduleReconnect("connect to ${brokerUrl} failed: ${e.message}")
+        state.reconnectFailures = (state.reconnectFailures ?: 0) + 1
+        if (state.reconnectFailures == 3) notifyFailure()
+        return false
     }
 }
 
@@ -69,44 +104,17 @@ def disconnectMqtt() {
 
 def mqttClientStatus(String status) {
     if (debugEnable) log.debug "MQTT Status: ${status}"
-    if (status.startsWith("Error")) runIn(30, reconnectMqtt)
+    // A failed connect also reports an Error status here; scheduleReconnect()
+    // ignores it when that failure already booked the next retry.
+    if (status.startsWith("Error")) scheduleReconnect("status ${status}")
 }
 
-/* old version - new below)
 def reconnectMqtt() {
+    state.nextReconnectAt = 0
+    log.info "MQTT: reconnecting"
     disconnectMqtt()
-    pauseExecution(2000)
-    connectToMqtt()
-}
-*/
-
-def reconnectMqtt() {
-    log.warn "MQTT: Starting safe reconnect"
-
-    // 1. Try to disconnect cleanly
-    try {
-        interfaces.mqtt.disconnect()
-        log.info "MQTT: Disconnect OK"
-    } catch(e) {
-        log.warn "MQTT: Disconnect error: ${e}"
-    }
-
-    // 2. Give Hubitat time to release the socket
-    pauseExecution(500)
-
-    // 3. Attempt reconnect
-    try {
-        connectToMqtt()   // your existing connect logic
-        log.info "MQTT: Reconnect successful"
-        state.reconnectFailures = 0
-    } catch(e) {
-        log.error "MQTT: Reconnect FAILED: ${e}"
-        state.reconnectFailures = (state.reconnectFailures ?: 0) + 1
-
-        if(state.reconnectFailures >= 3) {
-            notifyFailure()
-        }
-    }
+    pauseExecution(500)    // give Hubitat time to release the socket
+    if (connectToMqtt()) log.info "MQTT: reconnect successful"
 }
 
 def mqttWatchdog() {
@@ -128,9 +136,10 @@ def mqttWatchdog() {
     long age = now() - state.lastMsg
     long threshold = 1000 * 60 * 5  // 5 minutes of silence
 
-    if(age > threshold) {
-        log.warn "MQTT watchdog: No messages for ${age/1000} seconds. Attempting reconnect."
-        reconnectMqtt()
+    // Books a reconnect instead of connecting here (v1.0.4), so the watchdog
+    // never adds a second attempt on top of one that is already waiting.
+    if(age > threshold && !reconnectPending()) {
+        scheduleReconnect("watchdog: no messages for ${(age / 60000) as long} min")
     }
 }
 
